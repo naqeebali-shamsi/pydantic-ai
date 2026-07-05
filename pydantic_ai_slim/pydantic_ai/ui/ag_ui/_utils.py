@@ -6,7 +6,7 @@ import importlib.metadata
 import json
 import re
 import warnings
-from typing import Any, Final
+from typing import Any, Final, NamedTuple
 
 from typing_extensions import Required, TypedDict
 
@@ -130,19 +130,30 @@ _ENCRYPTED_VALUE_NAMESPACE: Final = 'pydantic_ai'
 provider blob in the same slot is never mistaken for our data."""
 
 
+def _pack_encrypted_metadata(metadata: dict[str, Any]) -> str | None:
+    """Pack a `pydantic_ai`-only metadata dict into an AG-UI `encrypted_value` blob.
+
+    AG-UI has no generic per-tool metadata field, so we carry Pydantic-AI-only fields in
+    `encrypted_value` — the protocol's opaque, client-echoed state-continuity slot. The payload is
+    nested under a `pydantic_ai` key so a genuine provider blob in the same slot (e.g. Google's
+    encrypted thinking on a tool call) is never read as our data. Returns `None` when there's nothing
+    to carry, so the field is only ever set when there's a claim to carry.
+    """
+    if not metadata:
+        return None
+    return json.dumps({_ENCRYPTED_VALUE_NAMESPACE: metadata})
+
+
 def tool_kind_encrypted_value(tool_kind: ToolPartKind | None) -> str | None:
     """Pack a part's `tool_kind` into an AG-UI `encrypted_value` blob, namespaced under `pydantic_ai`.
 
-    AG-UI has no generic per-tool metadata field, so we carry the `tool_kind` discriminator in
-    `encrypted_value` — the protocol's opaque, client-echoed state-continuity slot. Our payload is
-    nested under a `pydantic_ai` key so a genuine provider blob in the same slot (e.g. Google's
-    encrypted thinking on a tool call) is never read as our data. The claim is untrusted coming back
-    in: `parse_encrypted_tool_kind` returns it only when the key is present, and it degrades to a
-    plain part if it doesn't validate.
+    Thin wrapper over `_pack_encrypted_metadata` carrying only `tool_kind`. The claim is untrusted
+    coming back in: `parse_encrypted_tool_kind` returns it only when the key is present, and it
+    degrades to a plain part if it doesn't validate.
     """
     if tool_kind is None:
         return None
-    return json.dumps({_ENCRYPTED_VALUE_NAMESPACE: {'tool_kind': tool_kind}})
+    return _pack_encrypted_metadata({'tool_kind': tool_kind})
 
 
 class _EncryptedValueKwargs(TypedDict, total=False):
@@ -159,6 +170,39 @@ def tool_kind_encrypted_value_kwargs(tool_kind: ToolPartKind | None, *, supporte
     claim to carry, never written as a bare `null` a pre-0.1.11 client wouldn't expect.
     """
     value = tool_kind_encrypted_value(tool_kind) if supported else None
+    return {'encrypted_value': value} if value is not None else {}
+
+
+def part_encrypted_value_kwargs(
+    *,
+    tool_kind: ToolPartKind | None = None,
+    part_id: str | None = None,
+    provider_name: str | None = None,
+    provider_details: dict[str, Any] | None = None,
+    supported: bool,
+) -> _EncryptedValueKwargs:
+    """`ToolCall`/`ToolMessage` kwargs carrying a tool part's Pydantic-AI-only fields as an `encrypted_value`.
+
+    Generalizes `tool_kind_encrypted_value_kwargs` to also carry the part-level `id`, `provider_name`,
+    and `provider_details` that AG-UI's `ToolCall`/`ToolMessage` shapes have no native slot for, so they
+    survive a `dump_messages` → `load_messages` round-trip instead of being silently dropped (#5937).
+
+    All fields are nested under the same `pydantic_ai` namespace as `tool_kind`, in one blob. Empty
+    (field omitted) when the target version predates `encrypted_value` (`supported=False`) or there's
+    nothing to carry, so a pre-0.1.11 client never sees an unexpected field or a bare `null`.
+    """
+    if not supported:
+        return {}
+    metadata: dict[str, Any] = {}
+    if tool_kind is not None:
+        metadata['tool_kind'] = tool_kind
+    if part_id is not None:
+        metadata['id'] = part_id
+    if provider_name is not None:
+        metadata['provider_name'] = provider_name
+    if provider_details is not None:
+        metadata['provider_details'] = provider_details
+    value = _pack_encrypted_metadata(metadata)
     return {'encrypted_value': value} if value is not None else {}
 
 
@@ -179,6 +223,25 @@ def warn_tool_kind_not_persisted(ag_ui_version: str) -> None:
     )
 
 
+def _read_encrypted_namespace(encrypted_value: str | None) -> dict[str, Any]:
+    """Extract the `pydantic_ai`-namespaced object from an AG-UI `encrypted_value` blob.
+
+    Client-supplied and untrusted: returns `{}` for anything that isn't a JSON object carrying a
+    `pydantic_ai` object, so a genuine provider encrypted blob (no `pydantic_ai` key) or a malformed
+    value degrades to a plain part.
+    """
+    if not encrypted_value:
+        return {}
+    try:
+        data = json.loads(encrypted_value)
+    except json.JSONDecodeError:
+        return {}
+    if not is_str_dict(data):
+        return {}
+    namespaced = data.get(_ENCRYPTED_VALUE_NAMESPACE)
+    return namespaced if is_str_dict(namespaced) else {}
+
+
 def parse_encrypted_tool_kind(encrypted_value: str | None) -> ToolPartKind | None:
     """Read a `tool_kind` claim from the `pydantic_ai` namespace of an AG-UI `encrypted_value` blob.
 
@@ -186,19 +249,40 @@ def parse_encrypted_tool_kind(encrypted_value: str | None) -> ToolPartKind | Non
     `{'pydantic_ai': {'tool_kind': <known ToolPartKind>}}` reads as `None`, so a genuine provider
     encrypted blob (no `pydantic_ai` key) or a forged claim degrades to a plain part.
     """
-    if not encrypted_value:
-        return None
-    try:
-        data = json.loads(encrypted_value)
-    except json.JSONDecodeError:
-        return None
-    if not is_str_dict(data):
-        return None
-    namespaced = data.get(_ENCRYPTED_VALUE_NAMESPACE)
-    if not is_str_dict(namespaced):
-        return None
-    tool_kind = namespaced.get('tool_kind')
+    tool_kind = _read_encrypted_namespace(encrypted_value).get('tool_kind')
     return parse_tool_kind(tool_kind) if isinstance(tool_kind, str) else None
+
+
+class EncryptedPartMetadata(NamedTuple):
+    """Part-level fields recovered from the `pydantic_ai` namespace of an AG-UI `encrypted_value` blob.
+
+    Each field is `None` when absent or malformed on the wire, so callers pass them straight through to
+    the part constructor.
+    """
+
+    id: str | None = None
+    provider_name: str | None = None
+    provider_details: dict[str, Any] | None = None
+
+
+def parse_encrypted_part_metadata(encrypted_value: str | None) -> EncryptedPartMetadata:
+    """Read the carried `id`, `provider_name`, and `provider_details` of a tool part from `encrypted_value`.
+
+    Inverse of the extra fields packed by
+    [`part_encrypted_value_kwargs`][pydantic_ai.ui.ag_ui._utils.part_encrypted_value_kwargs]. Each field
+    is validated by type and left `None` when absent or malformed, so a forged or partial claim degrades
+    to the fields that do validate rather than raising. `tool_kind` is intentionally not returned here —
+    it flows through `parse_encrypted_tool_kind` and the narrowing pass.
+    """
+    namespaced = _read_encrypted_namespace(encrypted_value)
+    part_id = namespaced.get('id')
+    provider_name = namespaced.get('provider_name')
+    provider_details = namespaced.get('provider_details')
+    return EncryptedPartMetadata(
+        id=part_id if isinstance(part_id, str) else None,
+        provider_name=provider_name if isinstance(provider_name, str) else None,
+        provider_details=provider_details if is_str_dict(provider_details) else None,
+    )
 
 
 def parse_builtin_tool_call_id(tool_call_id: str) -> tuple[str, str] | None:

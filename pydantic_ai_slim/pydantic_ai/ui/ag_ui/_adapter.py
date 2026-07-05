@@ -89,10 +89,13 @@ try:
         MULTIMODAL_VERSION,
         REASONING_VERSION,
         UPLOADED_FILE_ACTIVITY_TYPE,
+        EncryptedPartMetadata,
         dump_tool_return_content,
         parse_ag_ui_version,
         parse_builtin_tool_call_id,
+        parse_encrypted_part_metadata,
         parse_encrypted_tool_kind,
+        part_encrypted_value_kwargs,
         rehydrate_tool_return_content,
         thinking_encrypted_metadata,
         tool_kind_encrypted_value_kwargs,
@@ -440,6 +443,14 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
                             if tool_kind is not None:
                                 tool_kinds[tool_call_id] = tool_kind
 
+                            # Recover the `id`/`provider_name`/`provider_details` carried in
+                            # `encrypted_value` on dump, so they survive the round-trip (#5937).
+                            part_metadata = (
+                                parse_encrypted_part_metadata(tool_call.encrypted_value)
+                                if use_encrypted_value
+                                else EncryptedPartMetadata()
+                            )
+
                             builtin_id = parse_builtin_tool_call_id(tool_call_id)
                             if builtin_id is not None:
                                 provider_name, original_id = builtin_id
@@ -448,7 +459,11 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
                                         tool_name=tool_name,
                                         args=tool_call.function.arguments,
                                         tool_call_id=original_id,
+                                        # `provider_name` is authoritative from the prefixed id, so the
+                                        # carrier only supplies `id`/`provider_details`.
                                         provider_name=provider_name,
+                                        provider_details=part_metadata.provider_details,
+                                        id=part_metadata.id,
                                         tool_kind=tool_kind,
                                     )
                                 )
@@ -458,6 +473,9 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
                                         tool_name=tool_name,
                                         tool_call_id=tool_call_id,
                                         args=tool_call.function.arguments,
+                                        id=part_metadata.id,
+                                        provider_name=part_metadata.provider_name,
+                                        provider_details=part_metadata.provider_details,
                                         tool_kind=tool_kind,
                                     )
                                 )
@@ -484,12 +502,20 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
                     builtin_id = parse_builtin_tool_call_id(tool_call_id)
                     if builtin_id is not None:
                         provider_name, original_id = builtin_id
+                        # Recover the `provider_details` carried in `encrypted_value` on dump (#5937);
+                        # `provider_name` is authoritative from the prefixed id.
+                        return_metadata = (
+                            parse_encrypted_part_metadata(tool_msg.encrypted_value)
+                            if use_encrypted_value
+                            else EncryptedPartMetadata()
+                        )
                         builder.add(
                             NativeToolReturnPart(
                                 tool_name=tool_name,
                                 content=content,
                                 tool_call_id=original_id,
                                 provider_name=provider_name,
+                                provider_details=return_metadata.provider_details,
                                 tool_kind=tool_kind,
                             )
                         )
@@ -752,7 +778,15 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
                     ToolCall(
                         id=part.tool_call_id,
                         function=FunctionCall(name=part.tool_name, arguments=part.args_as_json_str()),
-                        **tool_kind_encrypted_value_kwargs(part.tool_kind, supported=use_encrypted_value),
+                        # Carry `id`/`provider_name`/`provider_details` alongside `tool_kind` — AG-UI's
+                        # `ToolCall` has no native slot for them, so without this they're dropped (#5937).
+                        **part_encrypted_value_kwargs(
+                            tool_kind=part.tool_kind,
+                            part_id=part.id,
+                            provider_name=part.provider_name,
+                            provider_details=part.provider_details,
+                            supported=use_encrypted_value,
+                        ),
                     )
                 )
             elif isinstance(part, NativeToolCallPart):
@@ -761,7 +795,14 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
                     ToolCall(
                         id=prefixed_id,
                         function=FunctionCall(name=part.tool_name, arguments=part.args_as_json_str()),
-                        **tool_kind_encrypted_value_kwargs(part.tool_kind, supported=use_encrypted_value),
+                        # `provider_name` already rides in `prefixed_id`; carry the remaining dropped
+                        # `id`/`provider_details` (and `tool_kind`) in `encrypted_value` (#5937).
+                        **part_encrypted_value_kwargs(
+                            tool_kind=part.tool_kind,
+                            part_id=part.id,
+                            provider_details=part.provider_details,
+                            supported=use_encrypted_value,
+                        ),
                     )
                 )
                 if builtin_return := builtin_returns.get(part.tool_call_id):
@@ -771,7 +812,13 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
                             id=_new_message_id(),
                             content=dump_tool_return_content(builtin_return.content),
                             tool_call_id=prefixed_id,
-                            **tool_kind_encrypted_value_kwargs(builtin_return.tool_kind, supported=use_encrypted_value),
+                            # `NativeToolReturnPart` has no `id` and its `provider_name` rides in
+                            # `prefixed_id`; carry the dropped `provider_details` (and `tool_kind`).
+                            **part_encrypted_value_kwargs(
+                                tool_kind=builtin_return.tool_kind,
+                                provider_details=builtin_return.provider_details,
+                                supported=use_encrypted_value,
+                            ),
                         )
                     )
             elif isinstance(part, NativeToolReturnPart):
@@ -823,10 +870,11 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         Note: The round-trip `dump_messages` -> `load_messages` is not fully lossless:
 
         - `TextPart.id`, `.provider_name`, `.provider_details` are lost.
-        - `ToolCallPart.id`, `.provider_name`, `.provider_details` are lost.
-        - `NativeToolCallPart.id`, `.provider_details` are lost (only `.provider_name` survives
-          via the prefixed tool call ID).
-        - `NativeToolReturnPart.provider_details` is lost.
+        - `ToolCallPart.id`, `.provider_name`, `.provider_details`, `NativeToolCallPart.id`,
+          `.provider_details`, and `NativeToolReturnPart.provider_details` round-trip via the
+          `pydantic_ai`-namespaced `encrypted_value` carrier on `ag_ui_version >= '0.1.11'`
+          (`NativeTool*` `.provider_name` continues to ride the prefixed tool call ID); on older
+          versions, where that carrier doesn't exist, they are lost.
         - `tool_kind` is lost when `ag_ui_version < '0.1.11'` (before its `encrypted_value` carrier
           existed), so typed tool parts reload as their base classes.
         - `tool_kind` is not restored on error/denied tool returns (a typed return implies

@@ -1731,6 +1731,153 @@ def test_dump_load_roundtrip_native_tool_search() -> None:
     assert isinstance(reloaded[0].parts[0], NativeToolSearchCallPart)
 
 
+def test_dump_load_roundtrip_tool_call_part_fields() -> None:
+    """`ToolCallPart.id`/`.provider_name`/`.provider_details` survive dump→load on >= 0.1.11 (#5937).
+
+    AG-UI's `ToolCall` has no native slot for these, so they ride the `pydantic_ai`-namespaced
+    `encrypted_value` carrier alongside `tool_kind`.
+    """
+    call = ToolCallPart(
+        tool_name='my_tool',
+        tool_call_id='call_abc',
+        args='{"x": 1}',
+        id='tc-id-1',
+        provider_name='openai',
+        provider_details={'reasoning': 'because'},
+    )
+    original: list[ModelMessage] = [
+        ModelResponse(parts=[call]),
+        ModelRequest(parts=[ToolReturnPart(tool_name='my_tool', tool_call_id='call_abc', content='ok')]),
+    ]
+
+    ag_ui_msgs = AGUIAdapter.dump_messages(original, ag_ui_version='0.1.13')
+    reloaded = AGUIAdapter.load_messages(ag_ui_msgs)
+    _sync_timestamps(original, reloaded)
+
+    reloaded_call = reloaded[0].parts[0]
+    assert isinstance(reloaded_call, ToolCallPart)
+    assert reloaded_call.id == 'tc-id-1'
+    assert reloaded_call.provider_name == 'openai'
+    assert reloaded_call.provider_details == {'reasoning': 'because'}
+    assert reloaded_call == call
+
+
+def test_dump_load_roundtrip_native_tool_call_part_fields() -> None:
+    """`NativeToolCallPart.id`/`.provider_details` and `NativeToolReturnPart.provider_details` round-trip (#5937).
+
+    `provider_name` already rides the prefixed builtin tool-call id; the remaining dropped fields ride
+    the `encrypted_value` carrier.
+    """
+    original: list[ModelMessage] = [
+        ModelResponse(
+            parts=[
+                NativeToolCallPart(
+                    tool_name='web_search',
+                    tool_call_id='ws-1',
+                    args='{"query": "pydantic"}',
+                    provider_name='anthropic',
+                    id='native-id-1',
+                    provider_details={'index': 0},
+                ),
+                NativeToolReturnPart(
+                    tool_name='web_search',
+                    tool_call_id='ws-1',
+                    content='results',
+                    provider_name='anthropic',
+                    provider_details={'status': 'complete'},
+                ),
+            ]
+        ),
+    ]
+
+    ag_ui_msgs = AGUIAdapter.dump_messages(original, ag_ui_version='0.1.13')
+    reloaded = AGUIAdapter.load_messages(ag_ui_msgs)
+    _sync_timestamps(original, reloaded)
+
+    reloaded_call = reloaded[0].parts[0]
+    assert isinstance(reloaded_call, NativeToolCallPart)
+    assert reloaded_call.id == 'native-id-1'
+    assert reloaded_call.provider_name == 'anthropic'
+    assert reloaded_call.provider_details == {'index': 0}
+
+    reloaded_return = reloaded[0].parts[1]
+    assert isinstance(reloaded_return, NativeToolReturnPart)
+    assert reloaded_return.provider_name == 'anthropic'
+    assert reloaded_return.provider_details == {'status': 'complete'}
+
+    assert reloaded == original
+
+
+def test_dump_omits_encrypted_value_without_part_fields() -> None:
+    """A plain `ToolCallPart` with no id/provider fields and no `tool_kind` still omits `encrypted_value`."""
+    original: list[ModelMessage] = [
+        ModelResponse(parts=[ToolCallPart(tool_name='regular', tool_call_id='c1', args='{}')]),
+    ]
+
+    ag_ui_msgs = AGUIAdapter.dump_messages(original, ag_ui_version='0.1.13')
+
+    assistant_msg = ag_ui_msgs[0]
+    assert isinstance(assistant_msg, AssistantMessage)
+    assert assistant_msg.tool_calls is not None
+    assert 'encrypted_value' not in assistant_msg.tool_calls[0].model_fields_set
+
+
+def test_load_tool_call_part_fields_garbage_encrypted_value_degrades() -> None:
+    """A forged/garbage `encrypted_value` degrades to a plain `ToolCallPart` with no recovered fields (#5937)."""
+    loaded = AGUIAdapter.load_messages(
+        [
+            AssistantMessage(
+                id='msg-1',
+                tool_calls=[
+                    ToolCall(
+                        id='call_abc',
+                        function=FunctionCall(name='my_tool', arguments='{}'),
+                        encrypted_value='not-json',
+                    )
+                ],
+            ),
+        ]
+    )
+
+    part = loaded[0].parts[0]
+    assert isinstance(part, ToolCallPart)
+    assert part.id is None
+    assert part.provider_name is None
+    assert part.provider_details is None
+
+
+def test_load_tool_call_part_fields_below_encrypted_value_version_dropped() -> None:
+    """On < 0.1.11 there's no `encrypted_value` carrier, so id/provider fields are dropped, not carried (#5937)."""
+    original: list[ModelMessage] = [
+        ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name='my_tool',
+                    tool_call_id='call_abc',
+                    args='{}',
+                    id='tc-id-1',
+                    provider_name='openai',
+                    provider_details={'k': 'v'},
+                )
+            ]
+        ),
+    ]
+
+    ag_ui_msgs = AGUIAdapter.dump_messages(original, ag_ui_version='0.1.10')
+
+    assistant_msg = ag_ui_msgs[0]
+    assert isinstance(assistant_msg, AssistantMessage)
+    assert assistant_msg.tool_calls is not None
+    assert 'encrypted_value' not in assistant_msg.tool_calls[0].model_fields_set
+
+    reloaded = AGUIAdapter.load_messages(ag_ui_msgs)
+    reloaded_call = reloaded[0].parts[0]
+    assert isinstance(reloaded_call, ToolCallPart)
+    assert reloaded_call.id is None
+    assert reloaded_call.provider_name is None
+    assert reloaded_call.provider_details is None
+
+
 def test_load_tool_kind_falls_back_to_call_claim() -> None:
     """A ToolMessage without its own `encrypted_value` narrows via the paired call's claim.
 
